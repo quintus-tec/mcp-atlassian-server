@@ -5,7 +5,7 @@ import os
 from typing import Any, Literal
 
 from atlassian import Jira
-from requests import Session
+from requests import Response, Session
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
@@ -22,7 +22,7 @@ from mcp_atlassian.utils.logging import (
     mask_sensitive,
 )
 from mcp_atlassian.utils.oauth import configure_oauth_session
-from mcp_atlassian.utils.proxy import apply_proxy_configuration
+from mcp_atlassian.utils.proxy import apply_proxy_configuration, copy_session_state
 from mcp_atlassian.utils.ssl import configure_ssl_verification
 from mcp_atlassian.utils.ssrf_adapter import mount_ssrf_pinning
 from mcp_atlassian.utils.upstream_errors import install_response_recorder
@@ -45,11 +45,14 @@ class JiraClient:
     config: JiraConfig
     preprocessor: JiraPreprocessor
 
-    def __init__(self, config: JiraConfig | None = None) -> None:
+    def __init__(
+        self, config: JiraConfig | None = None, *, probe_authentication: bool = True
+    ) -> None:
         """Initialize the Jira client with configuration options.
 
         Args:
             config: Optional configuration object (will use env vars if not provided)
+            probe_authentication: Allow the debug-mode credentials probe.
 
         Raises:
             ValueError: If configuration is invalid or required credentials are missing
@@ -227,7 +230,11 @@ class JiraClient:
         self._current_user_account_id = None
 
         # Test authentication during initialization (in debug mode only)
-        if logger.isEnabledFor(logging.DEBUG) and self.config.auth_type != "external":
+        if (
+            probe_authentication
+            and logger.isEnabledFor(logging.DEBUG)
+            and self.config.auth_type != "external"
+        ):
             try:
                 self._validate_authentication()
             except MCPAtlassianAuthenticationError:
@@ -381,6 +388,41 @@ class JiraClient:
         """PUT to Jira REST API v3 (required for ADF payloads on Cloud)."""
         url = self.jira.resource_url(resource, api_version="3")
         return self.jira.put(url, data=data)
+
+    def _post_api3_once(self, resource: str, data: dict[str, str]) -> Response:
+        """Send a mutation without adapter, redirect or PAC replays.
+
+        An isolated transport preserves the authenticated session's settings and
+        leaves the retry and redirect policy for every other operation intact.
+        """
+        with Session() as session:
+            copy_session_state(self.jira._session, session, copy_adapters=False)
+            configure_ssl_verification(
+                service_name="Jira",
+                url=self.jira.url,
+                session=session,
+                ssl_verify=self.config.ssl_verify,
+                no_proxy=self.config.no_proxy,
+            )
+            mount_ssrf_pinning(session, self.jira.url)
+            configure_concurrency(session, service="Jira")
+            configure_rate_limit(session, service="Jira")
+            configure_circuit_breaker(session, service="Jira")
+            routed_session = apply_proxy_configuration(
+                logger=logger,
+                service_name="Jira",
+                session=session,
+                config=self.config,
+                target_url=self.jira.url,
+                proxy_failover=False,
+            )
+            path = self.jira.resource_url(resource, api_version="3")
+            return routed_session.post(
+                f"{self.jira.url}/{path}",
+                json=data,
+                timeout=self.config.timeout,
+                allow_redirects=False,
+            )
 
     def get_paged(
         self,

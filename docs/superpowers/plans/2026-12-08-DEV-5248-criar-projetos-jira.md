@@ -28,8 +28,8 @@ External: Atlassian Cloud test site, OAuth app with the scope set from the catal
 
 ### Task 1: Install the fork development environment
 
-- [ ] Run `timeout 300 uv sync --frozen --all-extras --dev`. Expect dependencies resolved from the existing lock.
-- [ ] Run `uv run mcp-atlassian --help` and confirm the upstream CLI entry point.
+- [x] Run `timeout 300 uv sync --frozen --all-extras --dev`. Expect dependencies resolved from the existing lock.
+- [x] Run `uv run mcp-atlassian --help` and confirm the upstream CLI entry point.
 
 ### Task 2: Build the Jira REST operation and read-only proposal
 
@@ -37,11 +37,11 @@ Files: `src/mcp_atlassian/jira/projects.py`, `src/mcp_atlassian/jira/client.py` 
 
 Interfaces: `ProjectsMixin.project_creation_summary(name: str, project_key: str, lead_account_id: str) -> str`; `ProjectsMixin.create_project(name: str, project_key: str, lead_account_id: str) -> dict[str, bool | str]`.
 
-- [ ] Add `test_project_creation_summary_uses_selected_site_and_active_lead`, `test_create_project_posts_confirmed_payload_once` and `test_create_project_validates_before_post`. Assert selected-cloud `GET serverInfo`, `GET user?accountId=…`, missing/blank/inactive/mismatched lead or unsafe site origin causing zero POSTs, the exact business project body, and success link `https://example.atlassian.net/browse/EX`.
-- [ ] Run `uv run pytest -q tests/unit/jira/test_projects.py -k 'project_creation_summary or create_project'`. Expect failures on the new behavior.
-- [ ] Implement the two mixin methods. Use Jira Cloud REST v3, a shared project input validation path and the selected account's active user response. Normalize display input consistently and render it as plain confirmation text. Validate an HTTPS Jira Cloud site host and exact returned project key. Verify against Atlassian's Create project, Get user and Server info contracts linked from the spec.
-- [ ] Add `test_create_project_replay_and_failures_are_safe` for occupied key/name, racing calls, 401/403, 429, timeout, malformed 201, and 5xx with a single transport POST per invocation and no retry under `ATLASSIAN_RETRY_INCLUDE_WRITES=true`. Use the pinned retry implementation in `utils/http.py` and a session adapter mock or local controlled HTTP fixture. Check the client does not use a second key or set global retry state. Keep the fork's scope/expired distinction in sanitized messages.
-- [ ] Run the selected project and client tests in one invocation with `uv run pytest -q tests/unit/jira/test_projects.py tests/unit/jira/test_client_oauth.py`. Commit the REST implementation and tests.
+- [x] Add `test_project_creation_summary_uses_selected_site_and_active_lead`, `test_create_project_posts_confirmed_payload_once` and `test_create_project_validates_before_post`. Assert selected-cloud `GET serverInfo`, `GET user?accountId=…`, missing/blank/inactive/mismatched lead or unsafe site origin causing zero POSTs, the exact business project body, and success link `https://example.atlassian.net/browse/EX`.
+- [x] Run `uv run pytest -q tests/unit/jira/test_projects.py -k 'project_creation_summary or create_project'`. Expect failures on the new behavior.
+- [x] Implement the two mixin methods. Use Jira Cloud REST v3, a shared project input validation path and the selected account's active user response. Normalize display input consistently and render it as plain confirmation text. Validate an HTTPS Jira Cloud site host and exact returned project key. Verify against Atlassian's Create project, Get user and Server info contracts linked from the spec.
+- [x] Add `test_create_project_replay_and_failures_are_safe` for occupied key/name, racing calls, 401/403, 429, timeout, malformed 201, and 5xx with a single transport POST per invocation and no retry under `ATLASSIAN_RETRY_INCLUDE_WRITES=true`. Use the pinned retry implementation in `utils/http.py` and a session adapter mock or local controlled HTTP fixture. Check the client does not use a second key or set global retry state. Keep the fork's scope/expired distinction in sanitized messages.
+- [x] Run the selected project and client tests in one invocation with `uv run pytest -q tests/unit/jira/test_projects.py tests/unit/jira/test_client_oauth.py`. Commit the REST implementation and tests.
 
 ## Phase 2: MCP registration
 

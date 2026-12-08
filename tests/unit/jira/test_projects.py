@@ -1,15 +1,294 @@
 """Tests for the Jira ProjectsMixin."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from threading import Lock
 from typing import Any
 from unittest.mock import MagicMock, call, patch
+from urllib.parse import urlsplit
 
 import pytest
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import ReadTimeoutError
+from urllib3.response import HTTPResponse
+from urllib3.util.retry import Retry
 
 from mcp_atlassian.jira import JiraFetcher
 from mcp_atlassian.jira.config import JiraConfig
 from mcp_atlassian.jira.projects import ProjectsMixin
 from mcp_atlassian.models.jira.issue import JiraIssue
 from mcp_atlassian.models.jira.search import JiraSearchResult
+from mcp_atlassian.utils.oauth import BYOAccessTokenOAuthConfig
+
+_PROJECT_GATEWAY = "https://api.atlassian.com/ex/jira/selected-cloud/rest/api/3"
+_PROJECT_LEAD = {
+    "accountId": "712020:lead-id",
+    "active": True,
+    "displayName": "Project Lead",
+}
+_PROJECT_PAYLOAD = {
+    "name": "Example Project",
+    "key": "EX",
+    "leadAccountId": _PROJECT_LEAD["accountId"],
+    "projectTypeKey": "business",
+    "projectTemplateKey": (
+        "com.atlassian.jira-core-project-templates:"
+        "jira-core-simplified-project-management"
+    ),
+}
+
+
+@pytest.fixture
+def project_http_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]]:
+    """Keep real Requests authentication, adapter and redirect behavior."""
+    monkeypatch.setenv("ATLASSIAN_RETRY_TOTAL", "3")
+    monkeypatch.setenv("ATLASSIAN_RETRY_INCLUDE_WRITES", "true")
+    requests: list[tuple[str, str]] = []
+    replies: dict[str, Any] = {
+        "serverInfo": {"baseUrl": "https://example.atlassian.net"},
+        "user": _PROJECT_LEAD,
+        "project": lambda: (201, {"key": "EX"}),
+    }
+
+    def send(
+        pool: HTTPSConnectionPool,
+        method: str,
+        url: str,
+        *,
+        headers: Any,
+        body: bytes | None,
+        retries: Retry,
+        **kwargs: Any,
+    ) -> HTTPResponse:
+        assert pool.host == "api.atlassian.com"
+        assert headers["Authorization"] == "Bearer fixture-token"
+        full_url = f"https://{pool.host}{url}"
+        requests.append((method, full_url))
+        resource = urlsplit(url).path.rsplit("/", 1)[-1]
+        if method == "POST":
+            assert full_url == f"{_PROJECT_GATEWAY}/project"
+            assert body and json.loads(body) == _PROJECT_PAYLOAD
+            assert retries.total == 0
+            status, payload = replies["project"]()
+        else:
+            assert full_url.startswith(f"{_PROJECT_GATEWAY}/")
+            assert retries.total == 3
+            if resource == "user":
+                assert urlsplit(url).query == "accountId=712020%3Alead-id"
+            status, payload = 200, replies[resource]
+
+        return HTTPResponse(
+            status=status,
+            body=BytesIO(json.dumps(payload).encode()),
+            headers={"Location": "https://api.atlassian.com/redirect"}
+            if status == 307
+            else {},
+            preload_content=False,
+        )
+
+    monkeypatch.setattr(HTTPSConnectionPool, "urlopen", send)
+    config = JiraConfig(
+        url="https://unselected.atlassian.net",
+        auth_type="oauth",
+        oauth_config=BYOAccessTokenOAuthConfig(
+            access_token="fixture-token", cloud_id="selected-cloud"
+        ),
+    )
+    return JiraFetcher(config), requests, replies
+
+
+def test_project_creation_summary_uses_selected_site_and_active_lead(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+) -> None:
+    fetcher, calls, _ = project_http_boundary
+    summary = fetcher.project_creation_summary(
+        " Example Project ", "EX", _PROJECT_LEAD["accountId"]
+    )
+
+    assert "https://example.atlassian.net" in summary
+    assert "Example Project" in summary
+    assert "EX" in summary
+    assert "Project Lead" in summary
+    assert "project management" in summary.lower()
+    assert calls == [
+        ("GET", f"{_PROJECT_GATEWAY}/serverInfo"),
+        ("GET", f"{_PROJECT_GATEWAY}/user?accountId=712020%3Alead-id"),
+    ]
+
+
+def test_create_project_posts_confirmed_payload_once(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+) -> None:
+    fetcher, calls, _ = project_http_boundary
+    assert fetcher.create_project(
+        " Example Project ", "EX", _PROJECT_LEAD["accountId"]
+    ) == {
+        "success": True,
+        "key": "EX",
+        "url": "https://example.atlassian.net/browse/EX",
+    }
+    assert calls == [
+        ("GET", f"{_PROJECT_GATEWAY}/serverInfo"),
+        ("GET", f"{_PROJECT_GATEWAY}/user?accountId=712020%3Alead-id"),
+        ("POST", f"{_PROJECT_GATEWAY}/project"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "lead", "lead_response", "site"),
+    [
+        (" ", "EX", _PROJECT_LEAD["accountId"], _PROJECT_LEAD, None),
+        ("Example Project", "EX_1", _PROJECT_LEAD["accountId"], _PROJECT_LEAD, None),
+        ("Example Project", "EX", " ", _PROJECT_LEAD, None),
+        ("Example Project", "EX", "https://example.net/lead", _PROJECT_LEAD, None),
+        ("Example Project", "EX", _PROJECT_LEAD["accountId"], {}, None),
+        (
+            "Example Project",
+            "EX",
+            _PROJECT_LEAD["accountId"],
+            {**_PROJECT_LEAD, "active": False},
+            None,
+        ),
+        (
+            "Example Project",
+            "EX",
+            _PROJECT_LEAD["accountId"],
+            {**_PROJECT_LEAD, "accountId": "other"},
+            None,
+        ),
+        (
+            "Example Project",
+            "EX",
+            _PROJECT_LEAD["accountId"],
+            _PROJECT_LEAD,
+            "https://example.atlassian.net.evil.example",
+        ),
+        (
+            "Example Project",
+            "EX",
+            _PROJECT_LEAD["accountId"],
+            _PROJECT_LEAD,
+            "http://example.atlassian.net",
+        ),
+        (
+            "Example Project",
+            "EX",
+            _PROJECT_LEAD["accountId"],
+            _PROJECT_LEAD,
+            "https://user@example.atlassian.net",
+        ),
+    ],
+)
+def test_create_project_validates_before_post(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    name: str,
+    key: str,
+    lead: str,
+    lead_response: dict[str, Any],
+    site: str | None,
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    replies["user"] = lead_response
+    if site:
+        replies["serverInfo"] = {"baseUrl": site}
+
+    result = fetcher.create_project(name, key, lead)
+    assert result["success"] is False
+    assert all(method == "GET" for method, _ in calls)
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "category"),
+    [
+        (
+            400,
+            {"errors": {"projectKey": "Project with this project key already exists"}},
+            "conflict",
+        ),
+        (
+            400,
+            {"errors": {"projectName": "A project with that name already exists"}},
+            "conflict",
+        ),
+        (401, {"message": "fixture-private-value"}, "unauthorized"),
+        (
+            401,
+            {"message": "Unauthorized; scope does not match fixture-private-value"},
+            "unauthorized",
+        ),
+        (403, {"errorMessages": ["fixture-private-value"]}, "unauthorized"),
+        (429, {"errorMessages": ["fixture-private-value"]}, "rate_limited"),
+        (201, {}, "outcome_unknown"),
+        (201, {"key": "OTHER"}, "outcome_unknown"),
+        (307, {}, "outcome_unknown"),
+        (503, {}, "outcome_unknown"),
+        (None, {}, "outcome_unknown"),
+    ],
+)
+def test_create_project_replay_and_failures_are_safe(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    status: int | None,
+    payload: object,
+    category: str,
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+
+    def reply() -> tuple[int, object]:
+        if status is None:
+            raise ReadTimeoutError(None, "/project", "fixture-private-value")
+        return status, payload
+
+    replies["project"] = reply
+    result = fetcher.create_project("Example Project", "EX", _PROJECT_LEAD["accountId"])
+
+    assert result["success"] is False
+    assert result["error"] == category
+    assert "fixture-private-value" not in str(result)
+    assert calls.count(("POST", f"{_PROJECT_GATEWAY}/project")) == 1
+    assert len(calls) == 3
+    if category == "outcome_unknown":
+        assert "same key and name" in str(result["message"])
+    if status == 401:
+        assert ("reconnect" in str(result["message"]).lower()) == (
+            "scope" not in str(payload)
+        )
+
+
+def test_create_project_preserves_confirmed_values_on_concurrent_calls(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    lock = Lock()
+    created = False
+
+    def reply() -> tuple[int, object]:
+        nonlocal created
+        with lock:
+            if created:
+                return 400, {"errors": {"projectKey": "Project key is already in use"}}
+            created = True
+            return 201, {"key": "EX"}
+
+    replies["project"] = reply
+    with ThreadPoolExecutor(2) as executor:
+        running = [
+            executor.submit(
+                fetcher.create_project,
+                "Example Project",
+                "EX",
+                _PROJECT_LEAD["accountId"],
+            )
+            for _ in range(2)
+        ]
+        results = [call.result(timeout=5) for call in running]
+    assert [result["error"] for result in results if not result["success"]] == [
+        "conflict"
+    ]
+    assert sum(result["success"] is True for result in results) == 1
+    assert calls.count(("POST", f"{_PROJECT_GATEWAY}/project")) == 2
 
 
 @pytest.fixture
