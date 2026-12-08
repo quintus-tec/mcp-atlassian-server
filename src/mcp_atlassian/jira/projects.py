@@ -8,6 +8,7 @@ from typing import Any
 from requests import Response
 from requests.exceptions import RequestException
 
+from mcp_atlassian.utils.http import CircuitBreakerOpenError
 from mcp_atlassian.utils.upstream_errors import extract_error_message, run_untraced
 
 from ..models import JiraProject
@@ -32,6 +33,7 @@ _OUTCOME_UNKNOWN = (
     "Jira did not confirm creation. Check the same key and name in Jira "
     "before trying again."
 )
+_PROJECT_REQUESTS_PAUSED = "Requests to Jira are temporarily paused. No project was submitted. Try again later."
 
 
 class ProjectCreationError(ValueError):
@@ -143,21 +145,15 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
                 "unauthorized", "Connect a Jira Cloud account and select its Jira site."
             )
 
-        try:
-            site = self._get_project_creation_context("serverInfo")
-            origin = site.get("baseUrl")
-            if not isinstance(origin, str) or not _CLOUD_SITE_ORIGIN.fullmatch(origin):
-                raise ProjectCreationError(
-                    "outcome_unknown",
-                    "Could not verify the Jira Cloud site. No project was submitted.",
-                )
-
-            user = self._get_project_creation_context("user", accountId=lead_account_id)
-        except RequestException:
+        site = self._get_project_creation_context("serverInfo")
+        origin = site.get("baseUrl")
+        if not isinstance(origin, str) or not _CLOUD_SITE_ORIGIN.fullmatch(origin):
             raise ProjectCreationError(
                 "outcome_unknown",
-                "Could not verify the Jira site or active project lead. No project was submitted.",
-            ) from None
+                "Could not verify the Jira Cloud site. No project was submitted.",
+            )
+
+        user = self._get_project_creation_context("user", accountId=lead_account_id)
         display_name = user.get("displayName")
         display_name = display_name.strip() if isinstance(display_name, str) else ""
         if (
@@ -176,12 +172,22 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
         self, resource: str, **params: str
     ) -> dict[str, Any]:
         path = self.jira.resource_url(resource, api_version="3")
-        response = self.jira._session.get(
-            f"{self.jira.url}/{path}",
-            params=params,
-            timeout=self.config.timeout,
-            allow_redirects=False,
-        )
+        try:
+            response = self.jira._session.get(
+                f"{self.jira.url}/{path}",
+                params=params,
+                timeout=self.config.timeout,
+                allow_redirects=False,
+            )
+        except CircuitBreakerOpenError:
+            raise ProjectCreationError(
+                "rate_limited", _PROJECT_REQUESTS_PAUSED
+            ) from None
+        except (RequestException, ValueError):
+            raise ProjectCreationError(
+                "outcome_unknown",
+                "Could not verify the Jira site or active project lead. No project was submitted.",
+            ) from None
         if response.status_code != 200:
             raise _project_api_error(response, mutation=False)
         return _project_response_body(response)
@@ -230,6 +236,12 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
                 raise ProjectCreationError("outcome_unknown", _OUTCOME_UNKNOWN)
         except ProjectCreationError as exc:
             return {"success": False, "error": exc.category, "message": str(exc)}
+        except CircuitBreakerOpenError:
+            return {
+                "success": False,
+                "error": "rate_limited",
+                "message": _PROJECT_REQUESTS_PAUSED,
+            }
         except RequestException:
             return {
                 "success": False,

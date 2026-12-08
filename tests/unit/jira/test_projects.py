@@ -1,6 +1,7 @@
 """Tests for the Jira ProjectsMixin."""
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from threading import Lock
@@ -16,9 +17,10 @@ from urllib3.util.retry import Retry
 
 from mcp_atlassian.jira import JiraFetcher
 from mcp_atlassian.jira.config import JiraConfig
-from mcp_atlassian.jira.projects import ProjectsMixin
+from mcp_atlassian.jira.projects import ProjectCreationError, ProjectsMixin
 from mcp_atlassian.models.jira.issue import JiraIssue
 from mcp_atlassian.models.jira.search import JiraSearchResult
+from mcp_atlassian.utils import http
 from mcp_atlassian.utils.oauth import BYOAccessTokenOAuthConfig
 
 _PROJECT_GATEWAY = "https://api.atlassian.com/ex/jira/selected-cloud/rest/api/3"
@@ -51,6 +53,7 @@ def project_http_boundary(
         "serverInfo": {"baseUrl": "https://example.atlassian.net"},
         "user": _PROJECT_LEAD,
         "project": lambda: (201, {"key": "EX"}),
+        "redirect_location": "https://api.atlassian.com/redirect",
     }
 
     def send(
@@ -72,20 +75,39 @@ def project_http_boundary(
             assert full_url == f"{_PROJECT_GATEWAY}/project"
             assert body and json.loads(body) == _PROJECT_PAYLOAD
             assert retries.total == 0
-            status, payload = replies["project"]()
+            if "localized_duplicate" in replies:
+                english = (
+                    headers.get("Accept-Language") == "en-US"
+                    and headers.get("X-Force-Accept-Language") == "true"
+                )
+                status, payload = (
+                    400,
+                    {
+                        "errors": {
+                            "projectKey": (
+                                "Project key already exists."
+                                if english
+                                else "A chave do projeto já existe."
+                            )
+                        }
+                    },
+                )
+            else:
+                status, payload = replies["project"]()
         else:
             assert full_url.startswith(f"{_PROJECT_GATEWAY}/")
             assert retries.total == 3
             if resource == "user":
                 assert urlsplit(url).query == "accountId=712020%3Alead-id"
-            status, payload = 200, replies[resource]
+            payload = replies[resource]
+            if callable(payload):
+                payload = payload()
+            status = replies.get(f"{resource}_status", 200)
 
         return HTTPResponse(
             status=status,
             body=BytesIO(json.dumps(payload).encode()),
-            headers={"Location": "https://api.atlassian.com/redirect"}
-            if status == 307
-            else {},
+            headers={"Location": replies["redirect_location"]} if status == 307 else {},
             preload_content=False,
         )
 
@@ -303,6 +325,125 @@ def test_create_project_preserves_confirmed_values_on_concurrent_calls(
     ]
     assert sum(result["success"] is True for result in results) == 1
     assert calls.count(("POST", f"{_PROJECT_GATEWAY}/project")) == 2
+
+
+def test_create_project_classifies_duplicate_with_non_english_jira_user(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    fetcher.jira._session.headers["Accept-Language"] = "pt-BR"
+    replies["localized_duplicate"] = True
+
+    result = fetcher.create_project("Example Project", "EX", _PROJECT_LEAD["accountId"])
+
+    assert result["error"] == "conflict"
+    assert calls.count(("POST", f"{_PROJECT_GATEWAY}/project")) == 1
+    assert fetcher.jira._session.headers["Accept-Language"] == "pt-BR"
+    assert "X-Force-Accept-Language" not in fetcher.jira._session.headers
+
+
+def test_create_project_sanitizes_blocked_redirect_without_replaying(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    replies["redirect_location"] = (
+        r"https://fixture.invalid\@other.invalid/?private=fixture-secret"
+    )
+    replies["project"] = lambda: (307, {})
+
+    result = fetcher.create_project("Example Project", "EX", _PROJECT_LEAD["accountId"])
+
+    assert result["error"] == "outcome_unknown"
+    assert "same key and name" in str(result["message"])
+    assert "fixture-secret" not in str(result)
+    assert "fixture-secret" not in caplog.text
+    assert calls.count(("POST", f"{_PROJECT_GATEWAY}/project")) == 1
+    assert len(calls) == 3
+
+
+def test_project_creation_summary_sanitizes_blocked_validation_redirect(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    replies["redirect_location"] = (
+        r"https://fixture.invalid\@other.invalid/?private=fixture-secret"
+    )
+    replies["serverInfo_status"] = 307
+
+    with pytest.raises(ProjectCreationError, match="No project was submitted") as exc:
+        fetcher.project_creation_summary(
+            "Example Project", "EX", _PROJECT_LEAD["accountId"]
+        )
+
+    assert "fixture-secret" not in str(exc.value)
+    assert "fixture-secret" not in caplog.text
+    assert calls == [("GET", f"{_PROJECT_GATEWAY}/serverInfo")]
+
+
+def test_create_project_sanitizes_proxy_setup_failure_before_sending(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fetcher, calls, _ = project_http_boundary
+    fetcher.config.proxy_wpad_enable = True
+    fetcher.config.proxy_wpad_url = (
+        "https://proxy.invalid/wpad.dat?token=fixture-secret"
+    )
+    caplog.set_level(logging.INFO)
+
+    def unavailable_pac(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("Could not load fixture PAC")
+
+    monkeypatch.setattr("mcp_atlassian.utils.proxy._load_pac_file", unavailable_pac)
+
+    result = fetcher.create_project("Example Project", "EX", _PROJECT_LEAD["accountId"])
+
+    assert result["error"] == "outcome_unknown"
+    assert "fixture-secret" not in str(result)
+    assert "fixture-secret" not in caplog.text
+    assert len(calls) == 2
+    assert all(method == "GET" for method, _ in calls)
+
+
+@pytest.mark.parametrize("before_preview", [True, False])
+def test_project_circuit_breaker_refusal_is_reported_without_sending(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    before_preview: bool,
+) -> None:
+    fetcher, calls, replies = project_http_boundary
+    breaker = http._CircuitBreaker(threshold=1, cooldown=30)
+    monkeypatch.setattr(http, "_circuit_breaker", breaker)
+    monkeypatch.setenv("ATLASSIAN_CIRCUIT_BREAKER_THRESHOLD", "1")
+    http.configure_circuit_breaker(fetcher.jira._session)
+
+    if before_preview:
+        breaker.on_response(503, probe=False)
+        with pytest.raises(
+            ProjectCreationError, match="No project was submitted"
+        ) as exc:
+            fetcher.project_creation_summary(
+                "Example Project", "EX", _PROJECT_LEAD["accountId"]
+            )
+        assert exc.value.category == "rate_limited"
+        assert not calls
+    else:
+
+        def active_lead() -> dict[str, Any]:
+            breaker.on_response(503, probe=False)
+            return _PROJECT_LEAD
+
+        replies["user"] = active_lead
+        result = fetcher.create_project(
+            "Example Project", "EX", _PROJECT_LEAD["accountId"]
+        )
+        assert result["error"] == "rate_limited"
+        assert "No project was submitted" in str(result["message"])
+        assert len(calls) == 2
+        assert all(method == "GET" for method, _ in calls)
 
 
 @pytest.fixture

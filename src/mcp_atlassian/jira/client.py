@@ -7,6 +7,7 @@ from typing import Any, Literal
 from atlassian import Jira
 from requests import Response, Session
 from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import RequestException
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
 from mcp_atlassian.preprocessing import JiraPreprocessor
@@ -408,21 +409,30 @@ class JiraClient:
             configure_concurrency(session, service="Jira")
             configure_rate_limit(session, service="Jira")
             configure_circuit_breaker(session, service="Jira")
-            routed_session = apply_proxy_configuration(
-                logger=logger,
-                service_name="Jira",
-                session=session,
-                config=self.config,
-                target_url=self.jira.url,
-                proxy_failover=False,
-            )
             path = self.jira.resource_url(resource, api_version="3")
-            return routed_session.post(
-                f"{self.jira.url}/{path}",
-                json=data,
-                timeout=self.config.timeout,
-                allow_redirects=False,
-            )
+            try:
+                routed_session = apply_proxy_configuration(
+                    logger=logger,
+                    service_name="Jira",
+                    session=session,
+                    config=self.config,
+                    target_url=self.jira.url,
+                    proxy_failover=False,
+                )
+                return routed_session.post(
+                    f"{self.jira.url}/{path}",
+                    json=data,
+                    headers={
+                        "Accept-Language": "en-US",
+                        "X-Force-Accept-Language": "true",
+                    },
+                    timeout=self.config.timeout,
+                    allow_redirects=False,
+                )
+            except ValueError:
+                # PAC setup and response hooks can include private URLs in their
+                # exceptions, even when Requests never follows redirects.
+                raise RequestException("Jira returned an invalid response.") from None
 
     def get_paged(
         self,

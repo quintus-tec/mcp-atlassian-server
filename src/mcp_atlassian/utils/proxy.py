@@ -192,8 +192,7 @@ def apply_proxy_configuration(
         logger,
         service_name,
         "PROXY_WPAD_URL",
-        pac_url,
-        sensitive="@" in pac_url,
+        "[REDACTED]" if any(separator in pac_url for separator in "@?#") else pac_url,
     )
 
     try:
