@@ -61,11 +61,11 @@ Interfaces: `async def create_project(ctx: Context, name: str, project_key: str,
 
 ### Task 4: Validate the mounted tool contract
 
-- [ ] Boot the fork from the worktree with the existing streamable HTTP entry point. Check `GET /healthz`, MCP initialize/tools/list for ordinary and opt-in connection contexts, preview `tools/call` for no write, and creation `tools/call` against a test HTTP boundary for success, conflict and denial. Verify legacy Jira read and Confluence tools remain discoverable under their supported contexts.
+- [x] Boot the fork from the worktree with the existing streamable HTTP entry point. Check `GET /healthz`, MCP initialize/tools/list for ordinary and opt-in connection contexts, preview `tools/call` for no write, and creation `tools/call` against a test HTTP boundary for success, conflict and denial. Verify legacy Jira read and Confluence tools remain discoverable under their supported contexts.
 - [ ] In the signed-in dev browser session, replay the integrated chat and configured-agent journey with llm-chat-service. If only sandbox credentials are pending, exercise real connector/approval transport with Jira mocked at its boundary and record the authorized live write in report §8. Use only an explicitly designated sandbox project namespace for live proof.
 - [ ] browser check (the dev stage's runtime-validation §Browser, Implementation)
 
 ### Task 5: Record the immutable source ref
 
-- [ ] Push the implementation to this PR branch in the developer stage. Record the reviewed source SHA for the mcp-servers pin and the three-PR merge order. Ensure the SHA reaches fork main at deploy time, or repin to the verified merged SHA before deploying the wrapper.
-- [ ] Commit the validation report with selected suite, transport, test evidence and any external verification still pending. The fork CI runs the full suite.
+- [x] Push the implementation to this PR branch in the developer stage. Record the reviewed source SHA for the mcp-servers pin and the three-PR merge order. Ensure the SHA reaches fork main at deploy time, or repin to the verified merged SHA before deploying the wrapper.
+- [x] Commit the validation report with selected suite, transport, test evidence and any external verification still pending. The fork CI runs the full suite.
