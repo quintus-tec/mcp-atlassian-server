@@ -49,8 +49,17 @@ class ProxyConfigProtocol(Protocol):
 class _NoProxyAwarePACSession(PACSession):
     """PAC-enabled session that preserves explicit NO_PROXY bypasses."""
 
-    def __init__(self, pac: Any, no_proxy: str | None) -> None:
-        super().__init__(pac=pac)
+    def __init__(
+        self, pac: Any, no_proxy: str | None, *, proxy_failover: bool = True
+    ) -> None:
+        if proxy_failover:
+            super().__init__(pac=pac)
+        else:
+            super().__init__(
+                pac=pac,
+                exception_proxy_fail_filter=lambda _: False,
+                response_proxy_fail_filter=lambda _: False,
+            )
         self._no_proxy = no_proxy
 
     def request(
@@ -154,6 +163,7 @@ def apply_proxy_configuration(
     session: Session,
     config: ProxyConfigProtocol,
     target_url: str,
+    proxy_failover: bool = True,
 ) -> Session:
     """Apply static proxy or PAC/WPAD configuration to an existing session."""
     explicit_proxies = get_explicit_proxy_map(config)
@@ -182,8 +192,7 @@ def apply_proxy_configuration(
         logger,
         service_name,
         "PROXY_WPAD_URL",
-        pac_url,
-        sensitive="@" in pac_url,
+        "[REDACTED]" if any(separator in pac_url for separator in "@?#") else pac_url,
     )
 
     try:
@@ -204,8 +213,10 @@ def apply_proxy_configuration(
         msg = f"{service_name} WPAD/PAC configuration failed for {pac_url}: {e}"
         raise ValueError(msg) from e
 
-    pac_session = _NoProxyAwarePACSession(pac=pac, no_proxy=config.no_proxy)
-    _copy_session_state(source=session, target=pac_session)
+    pac_session = _NoProxyAwarePACSession(
+        pac=pac, no_proxy=config.no_proxy, proxy_failover=proxy_failover
+    )
+    copy_session_state(source=session, target=pac_session)
     logger.info(
         "%s PAC/WPAD routing enabled for %s",
         service_name,
@@ -214,8 +225,10 @@ def apply_proxy_configuration(
     return pac_session
 
 
-def _copy_session_state(source: Session, target: Session) -> None:
-    """Copy relevant requests.Session state when upgrading to PACSession."""
+def copy_session_state(
+    source: Session, target: Session, *, copy_adapters: bool = True
+) -> None:
+    """Copy request settings, optionally preserving the source adapters."""
     target.headers.clear()
     target.headers.update(source.headers)
     target.cookies.update(source.cookies)
@@ -229,8 +242,9 @@ def _copy_session_state(source: Session, target: Session) -> None:
     target.trust_env = source.trust_env
     target.max_redirects = source.max_redirects
 
-    for prefix, adapter in source.adapters.items():
-        target.mount(prefix, adapter)
+    if copy_adapters:
+        for prefix, adapter in source.adapters.items():
+            target.mount(prefix, adapter)
 
 
 def _validate_pac_for_target_url(*, pac: Any, target_url: str) -> None:

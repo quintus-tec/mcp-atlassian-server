@@ -7,17 +7,21 @@ import logging
 from typing import Annotated, Any
 
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_request
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import AliasChoices, Field
 from requests.exceptions import HTTPError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
+from mcp_atlassian.jira import JiraFetcher
 from mcp_atlassian.jira.constants import DEFAULT_READ_JIRA_FIELDS
 from mcp_atlassian.jira.forms_common import convert_datetime_to_timestamp
+from mcp_atlassian.jira.projects import ProjectCreationError
 from mcp_atlassian.models.jira import JiraAttachment
 from mcp_atlassian.models.jira.common import JiraUser
 from mcp_atlassian.servers.async_utils import run_jira_fetcher_call
-from mcp_atlassian.servers.dependencies import get_jira_fetcher
+from mcp_atlassian.servers.dependencies import get_jira_fetcher, jira_project_cloud_id
 from mcp_atlassian.servers.error_handling import ErrorPreservingFastMCP
 from mcp_atlassian.utils.decorators import check_write_access
 from mcp_atlassian.utils.media import (
@@ -37,6 +41,15 @@ logger = logging.getLogger(__name__)
 # (e.g., B7-214-68901), but every segment must contain digits.
 ISSUE_KEY_PATTERN = r"^[A-Z][A-Z0-9_]+-\d+(?:-\d+)*$"
 PROJECT_KEY_PATTERN = r"^[A-Z][A-Z0-9_]+$"
+JIRA_PROJECT_CREATION_TAG = "jira-project-creation"
+_ProjectName = Annotated[str, Field(description="The project name to confirm.")]
+_NewProjectKey = Annotated[
+    str, Field(description="The 2–10 character uppercase Jira project key to confirm.")
+]
+_ProjectLead = Annotated[
+    str,
+    Field(description="The lead's exact Atlassian account ID on the selected site."),
+]
 
 jira_mcp = ErrorPreservingFastMCP(
     name="Jira MCP Service",
@@ -3164,6 +3177,67 @@ async def get_project_components(
     jira = await get_jira_fetcher(ctx)
     components = jira.get_project_components(project_key)
     return json.dumps(components, indent=2, ensure_ascii=False)
+
+
+async def _project_jira_fetcher(ctx: Context) -> JiraFetcher:
+    selected = None
+    try:
+        selected = jira_project_cloud_id(get_http_request())
+    except RuntimeError:
+        pass
+    if not selected:
+        raise ToolError("Connect a Jira Cloud account and select its Jira site.")
+    try:
+        jira = await get_jira_fetcher(ctx, selected_cloud_id=selected)
+    except (MCPAtlassianAuthenticationError, RuntimeError, ValueError):
+        raise ToolError(
+            "Could not use the selected Jira Cloud OAuth connection."
+        ) from None
+    oauth = jira.config.oauth_config
+    if jira.config.auth_type != "oauth" or not oauth or oauth.cloud_id != selected:
+        raise ToolError("Could not use the selected Jira Cloud OAuth connection.")
+    return jira
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_projects", JIRA_PROJECT_CREATION_TAG},
+    annotations={"title": "Preview Jira Project", "readOnlyHint": True},
+)
+async def create_project_summary(
+    ctx: Context,
+    name: _ProjectName,
+    project_key: _NewProjectKey,
+    lead_account_id: _ProjectLead,
+) -> dict[str, str]:
+    """Validate the details on the selected Jira site for confirmation without creating a project."""
+    jira = await _project_jira_fetcher(ctx)
+    try:
+        with jira.jira._session:
+            text = await run_jira_fetcher_call(
+                jira.project_creation_summary, name, project_key, lead_account_id
+            )
+    except ProjectCreationError as exc:
+        raise ToolError(str(exc)) from None
+    return {"text": text}
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "toolset:jira_projects", JIRA_PROJECT_CREATION_TAG},
+    annotations={"title": "Create Jira Project", "destructiveHint": False},
+)
+@check_write_access
+async def create_project(
+    ctx: Context,
+    name: _ProjectName,
+    project_key: _NewProjectKey,
+    lead_account_id: _ProjectLead,
+) -> dict[str, bool | str]:
+    """Create a Jira Cloud business project with the confirmed name, key and lead. Return its key and link."""
+    jira = await _project_jira_fetcher(ctx)
+    with jira.jira._session:
+        return await run_jira_fetcher_call(
+            jira.create_project, name, project_key, lead_account_id
+        )
 
 
 @jira_mcp.tool(
