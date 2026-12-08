@@ -4,14 +4,17 @@
 
 **L3** covers selected-site OAuth authorization, tenant isolation, the Agent
 Service contract and concurrent Jira writes. Verdict **ready with caveats**.
-All 12 controlled scenarios below passed. The changed-file and related test
-selection passed 514 tests across seven files. The fork CI runs the full suite.
+All 17 scenario groups below passed. The changed-file and related test
+selection passed 520 tests across seven files. The fork CI runs the full suite.
 Changed-file Ruff formatting and lint passed. The pinned mypy hook fails before
 checking this change, as described in §6.
 
 The immutable implementation is
-[`abe4092e4425213db7f8b198c857c9d635620aa4`](https://github.com/quintus-tec/mcp-atlassian-server/commit/abe4092e4425213db7f8b198c857c9d635620aa4).
+[`39dd0ca59e1fbe83aa2e5f4d87bca948107ed758`](https://github.com/quintus-tec/mcp-atlassian-server/commit/39dd0ca59e1fbe83aa2e5f4d87bca948107ed758).
 It descends from the deployed source pin `cd7b6c3e3a6ff08b8d9bb4b0e0e1b1f460e6ff1b`.
+Code review found two high-priority issues in transport failure sanitization
+and duplicate classification, plus a circuit-breaker failure contract gap.
+All three findings were applied and revalidated.
 
 ## 2. Affected endpoints
 
@@ -22,6 +25,7 @@ It descends from the deployed source pin `cd7b6c3e3a6ff08b8d9bb4b0e0e1b1f460e6ff
 | Jira Cloud `GET /rest/api/3/serverInfo` and `GET /rest/api/3/user` | Resolve the canonical site and exact active lead via the selected cloud gateway. |
 | Jira Cloud `POST /rest/api/3/project` | Submit the confirmed business-project payload once with redirects and transport replays disabled. |
 | `GET /healthz` and legacy MCP discovery | Verify the existing health endpoint and Jira and Confluence tools after the change. |
+| Shared connector initiation and SSO callback | Verify connector discovery, requested scopes and decline handling through the signed-in application. |
 
 ## 3. Evidence per scenario
 
@@ -43,6 +47,11 @@ names and project values shown below belong to that fixture.
 | 10 | Timeout, 307, 503, 201 missing key, and 201 wrong key | At most one transport POST per invocation with write retries enabled globally. Every result was `outcome_unknown` and asked the user to check the same key and name before retrying. |
 | 11 | WPAD first proxy refused a single-attempt project POST | The configured first proxy was used once. Existing ordinary requests retained WPAD failover. |
 | 12 | Agent Service connector toolkit, approval round trip and configured-agent binding | Hydration used the selected grant's cloud ID. The connector showed the approval text, retained the same arguments, refused a rejected or consumed approval and blocked an action-only binding. The boundary recorded exactly one approved POST and returned a project URL. |
+| 13 | Jira 307 with a private query value in a rejected Location on the validation GET and write POST | Validation reported that no project was submitted. The POST reported uncertain outcome with the instruction to check the same key and name. Neither path exposed the private value or redirected. |
+| 14 | Duplicate-key HTTP 400 with a Portuguese profile | The POST requested an English validation response using Jira's documented headers, then returned conflict. The underlying session retained its original language. |
+| 15 | WPAD setup failed before a write with a private query value in the configured PAC URL | The error was sanitized and the boundary recorded no POST. The PAC URL stayed redacted in the logs. |
+| 16 | Circuit breaker opened before preview or between successful validation and the project POST | Both paths returned a safe temporary-refusal message. The circuit breaker prevented the affected GET or POST from reaching Jira. |
+| 17 | Signed-in connector catalogue at 1280×800 and 390×844, OAuth initiation, and declined consent | The Jira Projetos card was visible. Initiation returned HTTP 200, then the SSO relay redirected with the expected scopes (HTTP 302). The denial callback redirected to the app (HTTP 302). |
 
 `execute_request` is unavailable for the fork. The loopback health and MCP
 smoke used the real server, HTTP client and router, plus the real Agent Service
@@ -52,6 +61,9 @@ toolkit and confirmation code. The selected pytest files were
 `test_proxy.py`. The mutation check failed 30 new behavior cases after
 restoring the base implementation. The three ordinary-context tests passed by
 design because they also protect existing tool discovery and deny unknown tools.
+All six review regressions also failed on the pre-review implementation and
+passed after the fixes. The build-equivalent wrapper checkout passed streamable
+HTTP smoke and the Agent Service approval fixture with exactly one approved POST.
 
 ## 4. Bugs fixed
 
@@ -62,6 +74,13 @@ design because they also protect existing tool discovery and deny unknown tools.
 - PAC supports its own proxy retry loop in addition to the urllib3 retry
   policy. The project POST disables both. The PAC regression exercised an
   initial proxy failure with a second proxy available.
+- Review found that Requests invokes response hooks even when it will not
+  follow a redirect. Both project paths now retain the redirect guard and
+  sanitize errors before they reach MCP logging. WPAD setup failures and
+  circuit-breaker refusals also return safe messages.
+- Jira defaults to the user's or site's locale. The project POST asks Jira
+  for an English validation response so duplicate errors are classified
+  consistently. Other requests retain their language settings.
 
 ## 5. Problems needing decision
 
@@ -76,10 +95,11 @@ None. The existing pinned mypy failure has no bearing on the scoped release.
 - The existing protocol suite reported a Starlette `TestClient` deprecation
   warning for its httpx dependency. The new mounted scenarios ran without
   service warnings or errors outside expected denials.
-- The signed-in live chat card for this connector and a real Jira Cloud write
-  require an authorized sandbox OAuth grant. The loopback MCP server and Agent
-  Service confirmed the contract with a controlled Jira gateway. There is no
-  feature screenshot from the live browser.
+- The signed-in catalogue and OAuth decline were verified with browser
+  evidence. The signed-in regular-chat and configured-agent approval cards
+  and a real Jira Cloud write still require an authorized sandbox grant.
+  The loopback MCP server and Agent Service confirmed the contract with a
+  controlled Jira gateway.
 
 ## 7. Conclusion
 
@@ -105,4 +125,5 @@ adding a second project.
 Atlassian contract references.
 [Create project](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-projects/#api-rest-api-3-project-post),
 [Get user](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-users/#api-rest-api-3-user-get),
-[Server info](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-server-info/#api-rest-api-3-serverinfo-get).
+[Server info](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-server-info/#api-rest-api-3-serverinfo-get),
+[Special headers](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/#special-headers).

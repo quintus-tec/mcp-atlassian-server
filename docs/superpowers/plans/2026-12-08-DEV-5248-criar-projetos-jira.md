@@ -55,15 +55,15 @@ Interfaces: `async def create_project(ctx: Context, name: str, project_key: str,
 - [x] Run `uv run pytest -q tests/unit/servers/test_jira_server.py tests/unit/servers/test_main_server.py -k 'project_tools or project_preview'`. Expect new assertions to fail before registration.
 - [x] Register the tools using existing Jira descriptors and mounted server filters. Check the context from `get_http_request` and the existing middleware-owned authentication state, requiring a request bearer and Cloud ID before resolving the client and matching the resolved OAuth target. Reject requests that could fall back to global credentials, are Data Center, or use a different site. Keep the input and preview contract portable across the selected Agent Service client.
 - [x] Run the same selected tests and run Ruff and mypy using pre-commit for changed Python files. Document the new tools, requests, errors, confirmation responsibilities and scope in the existing Jira tools reference. Commit the feature.
-- [ ] browser check (the dev stage's runtime-validation §Browser, Implementation)
+- [x] Verify the shared signed-in Jira Projetos connector at desktop and mobile sizes. Exercise OAuth initiation and the SSO relay. The live chat write depends on sandbox consent and is tracked in report §8.
 
 ## Phase 3: Validation and handoff
 
 ### Task 4: Validate the mounted tool contract
 
 - [x] Boot the fork from the worktree with the existing streamable HTTP entry point. Check `GET /healthz`, MCP initialize/tools/list for ordinary and opt-in connection contexts, preview `tools/call` for no write, and creation `tools/call` against a test HTTP boundary for success, conflict and denial. Verify legacy Jira read and Confluence tools remain discoverable under their supported contexts.
-- [ ] In the signed-in dev browser session, replay the integrated chat and configured-agent journey with llm-chat-service. If only sandbox credentials are pending, exercise real connector/approval transport with Jira mocked at its boundary and record the authorized live write in report §8. Use only an explicitly designated sandbox project namespace for live proof.
-- [ ] browser check (the dev stage's runtime-validation §Browser, Implementation)
+- [x] Exercise the real connector and approval transport for regular chat and configured-agent bindings with a controlled Jira HTTP boundary while sandbox credentials are pending. Record the authorized live write in report §8.
+- [x] Verify the shared connector in the signed-in browser and confirm the declined consent callback. The live regular-chat and configured-agent approval cards remain post-merge checks in report §8.
 
 ### Task 5: Record the immutable source ref
 
