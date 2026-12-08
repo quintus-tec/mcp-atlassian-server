@@ -14,7 +14,8 @@ The immutable implementation is
 It descends from the deployed source pin `cd7b6c3e3a6ff08b8d9bb4b0e0e1b1f460e6ff1b`.
 Code review found two high-priority issues in transport failure sanitization
 and duplicate classification, plus a circuit-breaker failure contract gap.
-All three findings were applied and revalidated.
+All three findings were applied and revalidated. This validate run fixed
+the Jira tool count expectation from 63 to 65.
 
 ## 2. Affected endpoints
 
