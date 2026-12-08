@@ -15,7 +15,9 @@ It descends from the deployed source pin `cd7b6c3e3a6ff08b8d9bb4b0e0e1b1f460e6ff
 Code review found two high-priority issues in transport failure sanitization
 and duplicate classification, plus a circuit-breaker failure contract gap.
 All three findings were applied and revalidated. This validate run fixed
-the Jira tool count expectation from 63 to 65.
+the Jira tool count expectation from 63 to 65. The selected-header gate now
+lists both project tools with the full headers before it checks that omitting
+one required header hides and denies them.
 
 ## 2. Affected endpoints
 

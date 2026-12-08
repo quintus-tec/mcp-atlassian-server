@@ -113,6 +113,22 @@ async def _project_mcp_request(
 async def test_project_tools_require_explicit_cloud_oauth_context(
     jira_project_gateway: list[tuple[str, Any]], omit: str
 ) -> None:
+    app = main_mcp.http_app(path="/mcp", json_response=True, stateless_http=True)
+    async with (
+        app.lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={
+                **_SELECTED_JIRA_HEADERS,
+                "Accept": "application/json, text/event-stream",
+            },
+        ) as opted_in,
+    ):
+        listed = (await _project_mcp_request(opted_in, "tools/list"))["result"]
+        listed_names = {tool["name"] for tool in listed["tools"]}
+        assert _PROJECT_TOOLS <= listed_names
+
     headers = {
         **_SELECTED_JIRA_HEADERS,
         "Accept": "application/json, text/event-stream",
