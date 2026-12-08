@@ -13,6 +13,7 @@ from fastmcp.client import FastMCPTransport
 from fastmcp.exceptions import ToolError
 from starlette.requests import Request
 
+from mcp_atlassian.servers.jira import jira_mcp as standalone_jira_mcp
 from src.mcp_atlassian.jira import JiraFetcher
 from src.mcp_atlassian.jira.config import JiraConfig
 from src.mcp_atlassian.models.jira import (
@@ -32,6 +33,65 @@ from tests.fixtures.jira_mocks import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@pytest.mark.anyio
+async def test_project_tools_refuse_direct_calls_without_request_identity() -> None:
+    """The underlying Jira tools have no authority on their own."""
+    with patch("mcp_atlassian.servers.jira.get_jira_fetcher") as fetcher:
+        async with Client(standalone_jira_mcp) as client:
+            for name in ("create_project_summary", "create_project"):
+                result = await client.call_tool(
+                    name,
+                    {
+                        "name": "Example Project",
+                        "project_key": "EX",
+                        "lead_account_id": "acct-lead",
+                    },
+                    raise_on_error=False,
+                )
+                assert result.is_error
+                assert "select" in result.content[0].text.lower()
+        fetcher.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_project_tools_refuse_fetcher_for_a_different_site() -> None:
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Bearer fixture-token"),
+                (b"x-atlassian-cloud-id", b"selected-cloud"),
+                (b"x-quintus-jira-project-creation", b"1"),
+            ],
+            "state": {
+                "user_atlassian_token": "fixture-token",
+                "user_atlassian_auth_type": "oauth",
+                "user_atlassian_cloud_id": "selected-cloud",
+            },
+        }
+    )
+    mismatched = MagicMock()
+    mismatched.config.auth_type = "oauth"
+    mismatched.config.oauth_config.cloud_id = "different-cloud"
+    with (
+        patch("mcp_atlassian.servers.jira.get_http_request", return_value=request),
+        patch("mcp_atlassian.servers.jira.get_jira_fetcher", return_value=mismatched),
+    ):
+        async with Client(standalone_jira_mcp) as client:
+            result = await client.call_tool(
+                "create_project",
+                {
+                    "name": "Example Project",
+                    "project_key": "EX",
+                    "lead_account_id": "acct-lead",
+                },
+                raise_on_error=False,
+            )
+    assert result.is_error
+    assert "selected Jira Cloud OAuth connection" in result.content[0].text
+    mismatched.create_project.assert_not_called()
 
 
 @pytest.fixture

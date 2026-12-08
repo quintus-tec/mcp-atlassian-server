@@ -3,12 +3,228 @@
 import json
 import logging
 import os
+from io import BytesIO
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.response import HTTPResponse
 
 from mcp_atlassian.servers.main import UserTokenMiddleware, main_mcp
+
+_PROJECT_TOOLS = {"jira_create_project", "jira_create_project_summary"}
+_PROJECT_ARGS = {
+    "name": "Project Contract",
+    "project_key": "PC",
+    "lead_account_id": "acct-lead",
+}
+_SELECTED_JIRA_HEADERS = {
+    "Authorization": "Bearer selected-token",
+    "X-Atlassian-Cloud-Id": "selected-cloud",
+    "X-Quintus-Jira-Project-Creation": "1",
+}
+
+
+@pytest.fixture
+def jira_project_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, Any]]:
+    """Configure the mounted server with separate operator and caller identities."""
+    for name, value in {
+        "ATLASSIAN_OAUTH_ENABLE": "true",
+        "ATLASSIAN_OAUTH_CLOUD_ID": "operator-cloud",
+        "JIRA_OAUTH_ACCESS_TOKEN": "operator-token",
+        "JIRA_URL": "https://operator.atlassian.net",
+        "CONFLUENCE_URL": "https://operator.atlassian.net/wiki",
+        "CONFLUENCE_OAUTH_ACCESS_TOKEN": "operator-token",
+        "ALLOW_GLOBAL_CRED_FALLBACK": "true",
+        "TOOLSETS": "all",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("READ_ONLY_MODE", raising=False)
+    monkeypatch.delenv("ENABLED_TOOLS", raising=False)
+    monkeypatch.delenv("IGNORE_HEADER_AUTH", raising=False)
+    calls: list[tuple[str, Any]] = []
+    created = False
+
+    def send(
+        pool: HTTPSConnectionPool,
+        method: str,
+        url: str,
+        *,
+        headers: Any,
+        body: bytes | None,
+        **kwargs: Any,
+    ) -> HTTPResponse:
+        nonlocal created
+        assert pool.host == "api.atlassian.com"
+        assert url.startswith("/ex/jira/selected-cloud/rest/api/")
+        assert headers["Authorization"] == "Bearer selected-token"
+        calls.append((method, url))
+        status = 200
+        if url.endswith("/serverInfo"):
+            payload: dict[str, Any] = {"baseUrl": "https://fixture.atlassian.net"}
+        elif url.endswith("/myself"):
+            payload = {"accountId": "acct-self"}
+        elif "/user?" in url:
+            account = parse_qs(urlsplit(url).query)["accountId"][0]
+            payload = {
+                "accountId": account,
+                "active": account == "acct-lead",
+                "displayName": "Fixture Lead",
+            }
+        else:
+            assert method == "POST" and url.endswith("/rest/api/3/project")
+            assert body and json.loads(body)["leadAccountId"] == "acct-lead"
+            if created:
+                status, payload = 400, {"errors": {"projectKey": "Key already exists"}}
+            else:
+                status, payload = 201, {"key": "PC"}
+            created = True
+        return HTTPResponse(
+            status=status,
+            body=BytesIO(json.dumps(payload).encode()),
+            preload_content=False,
+        )
+
+    monkeypatch.setattr(HTTPSConnectionPool, "urlopen", send)
+    return calls
+
+
+async def _project_mcp_request(
+    client: httpx.AsyncClient, method: str, params: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    response = await client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "omit",
+    ["Authorization", "X-Atlassian-Cloud-Id", "X-Quintus-Jira-Project-Creation"],
+)
+async def test_project_tools_require_explicit_cloud_oauth_context(
+    jira_project_gateway: list[tuple[str, Any]], omit: str
+) -> None:
+    headers = {
+        **_SELECTED_JIRA_HEADERS,
+        "Accept": "application/json, text/event-stream",
+    }
+    del headers[omit]
+    app = main_mcp.http_app(path="/mcp", json_response=True, stateless_http=True)
+    async with (
+        app.lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            headers=headers,
+        ) as client,
+    ):
+        result = (await _project_mcp_request(client, "tools/list"))["result"]
+        names = {tool["name"] for tool in result["tools"]}
+        assert names.isdisjoint(_PROJECT_TOOLS)
+        assert {"jira_get_issue", "confluence_get_page"} <= names
+        for tool in _PROJECT_TOOLS:
+            denial = await _project_mcp_request(
+                client, "tools/call", {"name": tool, "arguments": _PROJECT_ARGS}
+            )
+            assert "error" in denial or denial["result"]["isError"]
+    assert not jira_project_gateway
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_project_preview_is_text_and_never_mutates(
+    jira_project_gateway: list[tuple[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
+) -> None:
+    if read_only:
+        monkeypatch.setenv("READ_ONLY_MODE", "true")
+    app = main_mcp.http_app(path="/mcp", json_response=True, stateless_http=True)
+    async with (
+        app.lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={
+                **_SELECTED_JIRA_HEADERS,
+                "Accept": "application/json, text/event-stream",
+            },
+        ) as client,
+    ):
+        assert (await client.get("/healthz")).json() == {"status": "ok"}
+        initialize = await _project_mcp_request(
+            client,
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "contract", "version": "1"},
+            },
+        )
+        assert initialize["result"]["serverInfo"]["name"]
+        result = (await _project_mcp_request(client, "tools/list"))["result"]
+        tools = {tool["name"]: tool for tool in result["tools"]}
+        preview = tools["jira_create_project_summary"]
+        assert set(preview["inputSchema"]["required"]) == set(_PROJECT_ARGS)
+        assert preview["annotations"]["readOnlyHint"] is True
+        if read_only:
+            assert "jira_create_project" not in tools
+        else:
+            write = tools["jira_create_project"]
+            assert write["inputSchema"] == preview["inputSchema"]
+
+        summary = (
+            await _project_mcp_request(
+                client,
+                "tools/call",
+                {"name": "jira_create_project_summary", "arguments": _PROJECT_ARGS},
+            )
+        )["result"]
+        assert summary["structuredContent"] == {
+            "text": (
+                "- Jira site: https://fixture.atlassian.net\n"
+                "- Project name: Project Contract\n"
+                "- Project key: PC\n"
+                "- Project lead: Fixture Lead\n"
+                "- Template: Business project management"
+            ),
+        }
+        refused = (
+            await _project_mcp_request(
+                client,
+                "tools/call",
+                {
+                    "name": "jira_create_project_summary",
+                    "arguments": {**_PROJECT_ARGS, "lead_account_id": "inactive"},
+                },
+            )
+        )["result"]
+        assert refused["isError"]
+        assert not any(method == "POST" for method, _ in jira_project_gateway)
+
+        call_params = {"name": "jira_create_project", "arguments": _PROJECT_ARGS}
+        creation = await _project_mcp_request(client, "tools/call", call_params)
+        if read_only:
+            assert "error" in creation or creation["result"]["isError"]
+            assert not any(method == "POST" for method, _ in jira_project_gateway)
+        else:
+            assert creation["result"]["structuredContent"] == {
+                "success": True,
+                "key": "PC",
+                "url": "https://fixture.atlassian.net/browse/PC",
+            }
+            replay = await _project_mcp_request(client, "tools/call", call_params)
+            assert replay["result"]["structuredContent"]["error"] == "conflict"
+            assert sum(method == "POST" for method, _ in jira_project_gateway) == 2
 
 
 @pytest.mark.anyio

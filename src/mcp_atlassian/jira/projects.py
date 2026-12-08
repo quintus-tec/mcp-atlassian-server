@@ -2,6 +2,7 @@
 
 import logging
 import re
+from string import punctuation
 from typing import Any
 
 from requests import Response
@@ -26,6 +27,7 @@ _CLOUD_SITE_ORIGIN = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.-]*")
+_MARKDOWN_PUNCTUATION = re.compile(f"[{re.escape(punctuation)}]")
 _OUTCOME_UNKNOWN = (
     "Jira did not confirm creation. Check the same key and name in Jira "
     "before trying again."
@@ -191,12 +193,16 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
         name, origin, display_name = run_untraced(
             self._validate_project_creation, name, project_key, lead_account_id
         )
+        # The confirmation card renders Markdown. Escape values independently
+        # of the project data so punctuation cannot obscure the agreed details.
+        display_project = _MARKDOWN_PUNCTUATION.sub(r"\\\g<0>", name)
+        display_lead = _MARKDOWN_PUNCTUATION.sub(r"\\\g<0>", display_name)
         return (
-            f"Jira site: {origin}\n"
-            f"Project name: {name}\n"
-            f"Project key: {project_key}\n"
-            f"Project lead: {display_name}\n"
-            "Template: Business project management"
+            f"- Jira site: {origin}\n"
+            f"- Project name: {display_project}\n"
+            f"- Project key: {project_key}\n"
+            f"- Project lead: {display_lead}\n"
+            "- Template: Business project management"
         )
 
     def create_project(

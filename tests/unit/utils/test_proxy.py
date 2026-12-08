@@ -418,7 +418,9 @@ def test_apply_proxy_configuration_wraps_session_for_wpad():
         )
 
     assert result is pac_session
-    mock_pac_session.assert_called_once_with(pac=pac, no_proxy=None)
+    mock_pac_session.assert_called_once_with(
+        pac=pac, no_proxy=None, proxy_failover=True
+    )
     mock_load_pac.assert_called_once_with(
         pac_url="http://wpad.example.com/wpad.dat",
         verify=source_session.verify,
@@ -433,6 +435,39 @@ def test_apply_proxy_configuration_wraps_session_for_wpad():
     assert pac_session.trust_env is False
     assert pac_session.hooks["response"] == [response_hook]
     assert pac_session.get_adapter("https://example.com") is custom_adapter
+
+
+def test_wpad_uses_first_proxy_without_replaying_mutations() -> None:
+    pac = MagicMock()
+    pac.find_proxy_for_url.return_value = (
+        "PROXY first.example:8080; PROXY second.example:8080"
+    )
+    url = "https://api.atlassian.com/ex/jira/selected-cloud/rest/api/3/project"
+    config = JiraConfig(
+        url="https://fixture.atlassian.net",
+        auth_type="oauth",
+        proxy_wpad_enable=True,
+    )
+    with (
+        Session() as session,
+        patch("mcp_atlassian.utils.proxy._load_pac_file", return_value=pac),
+        patch.object(
+            Session, "request", side_effect=ProxyError("unavailable")
+        ) as request,
+    ):
+        routed_session = apply_proxy_configuration(
+            logger=MagicMock(),
+            service_name="Jira",
+            session=session,
+            config=config,
+            target_url=url,
+            proxy_failover=False,
+        )
+        with pytest.raises(ProxyError, match="unavailable"):
+            routed_session.post(url)
+
+    request.assert_called_once()
+    assert request.call_args.kwargs["proxies"]["https"] == "http://first.example:8080"
 
 
 @pytest.mark.parametrize(

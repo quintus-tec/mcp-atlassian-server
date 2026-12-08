@@ -1,6 +1,35 @@
 ---
 title: "Jira Links & Versions"
-description: "Issue links, epic links, remote links, project versions, and components"
+description: "Jira project creation, issue links, versions, and components"
+---
+
+### Preview and Create a Jira Cloud Project
+
+`jira_create_project_summary` validates a proposed business project and returns
+`{"text": "…"}` for a confirmation card. It shows the selected Jira site,
+project name, key, active lead and Project Management template. Failed validation
+returns an MCP tool error.
+
+`jira_create_project` submits the same details to the selected Jira Cloud site.
+Callers must obtain the user's approval for those details before invoking it.
+The tool is disabled when `READ_ONLY_MODE=true`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | `string` | Yes | The project name |
+| `project_key` | `string` | Yes | A 2–10 character key that starts with an uppercase letter and contains only uppercase letters and digits |
+| `lead_account_id` | `string` | Yes | The exact account ID of an active user on the selected site |
+
+Both tools require `X-Quintus-Jira-Project-Creation: 1`, a request OAuth bearer
+token and the selected `X-Atlassian-Cloud-Id`. The grant needs `read:jira-user`,
+`read:project:jira` and `write:project:jira`. Jira enforces Browse users and
+groups for lead validation and Administer Jira for creation.
+
+Creation returns `{"success": true, "key": "EX", "url": "https://example.atlassian.net/browse/EX"}`
+or `{"success": false, "error": "…", "message": "…"}`. The error is one of
+`invalid_input`, `unauthorized`, `conflict`, `rate_limited` or `outcome_unknown`.
+If Jira fails to confirm the result, check the same key and name before trying again.
+
 ---
 
 ### Get Link Types

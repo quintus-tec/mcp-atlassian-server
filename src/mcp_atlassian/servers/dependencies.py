@@ -9,6 +9,7 @@ import dataclasses
 import hashlib
 import logging
 import os
+import re
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -26,10 +27,10 @@ from mcp_atlassian.utils.env import (
     is_env_ssl_verify,
     is_env_truthy,
 )
-from mcp_atlassian.utils.oauth import OAuthConfig
+from mcp_atlassian.utils.oauth import BYOAccessTokenOAuthConfig, OAuthConfig
 from mcp_atlassian.utils.proxy import get_proxy_settings_from_env
 from mcp_atlassian.utils.upstream_errors import run_untraced
-from mcp_atlassian.utils.urls import validate_url_for_ssrf
+from mcp_atlassian.utils.urls import is_atlassian_cloud_url, validate_url_for_ssrf
 
 if TYPE_CHECKING:
     from mcp_atlassian.confluence.config import (
@@ -1051,11 +1052,35 @@ async def _get_fetcher(ctx: Context, spec: _ServiceSpec) -> Any:
     )
 
 
-async def get_jira_fetcher(ctx: Context) -> JiraFetcher:
+def jira_project_cloud_id(request: Request | None) -> str | None:
+    """Read the opted-in Jira Cloud identity from authenticated request state."""
+    if request is None or request.headers.get("X-Quintus-Jira-Project-Creation") != "1":
+        return None
+    state = request.state
+    cloud_id = request.headers.get("X-Atlassian-Cloud-Id", "").strip()
+    bearer = request.headers.get("Authorization", "")
+    if (
+        getattr(state, "user_atlassian_auth_type", None) != "oauth"
+        or not bearer.startswith("Bearer ")
+        or not bearer[7:].strip()
+        or bearer[7:].strip() != getattr(state, "user_atlassian_token", None)
+        or not re.fullmatch(r"[A-Za-z0-9-]+", cloud_id)
+        or cloud_id != getattr(state, "user_atlassian_cloud_id", None)
+        or "X-Atlassian-Jira-Url" in request.headers
+        or "X-Atlassian-Jira-Personal-Token" in request.headers
+    ):
+        return None
+    return cloud_id
+
+
+async def get_jira_fetcher(
+    ctx: Context, *, selected_cloud_id: str | None = None
+) -> JiraFetcher:
     """Returns a JiraFetcher instance appropriate for the current request context.
 
     Args:
         ctx: The FastMCP context.
+        selected_cloud_id: Require this explicitly selected project tool identity.
 
     Returns:
         JiraFetcher instance for the current user or global config.
@@ -1063,7 +1088,32 @@ async def get_jira_fetcher(ctx: Context) -> JiraFetcher:
     Raises:
         ValueError: If configuration or credentials are invalid.
     """
-    return await _get_fetcher(ctx, _jira_spec())
+    spec = _jira_spec()
+    if selected_cloud_id is None:
+        return await _get_fetcher(ctx, spec)
+
+    request = get_http_request()
+    if jira_project_cloud_id(request) != selected_cloud_id:
+        raise ValueError("The selected Jira Cloud identity changed.")
+    base = _get_global_config(ctx, spec)
+    if not isinstance(base, JiraConfig) or (
+        base.url and not is_atlassian_cloud_url(base.url)
+    ):
+        raise ValueError("Project creation requires a Jira Cloud server.")
+
+    # The selected-site REST requests check authorization themselves. Using the
+    # ordinary fallback or a separate credential probe would widen that context.
+    token = _resolve_oauth_access_token(request.state.user_atlassian_token, "Jira")
+    config = dataclasses.replace(
+        base,
+        auth_type="oauth",
+        oauth_config=BYOAccessTokenOAuthConfig(
+            access_token=token, cloud_id=selected_cloud_id
+        ),
+        custom_headers=None,
+        passthrough_headers=None,
+    )
+    return JiraFetcher(config=config, probe_authentication=False)
 
 
 async def get_confluence_fetcher(ctx: Context) -> ConfluenceFetcher:

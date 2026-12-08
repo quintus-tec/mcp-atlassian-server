@@ -119,6 +119,20 @@ def test_project_creation_summary_uses_selected_site_and_active_lead(
     ]
 
 
+def test_project_creation_summary_displays_markdown_punctuation_literally(
+    project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
+) -> None:
+    fetcher, _, replies = project_http_boundary
+    replies["user"] = {**_PROJECT_LEAD, "displayName": "<Lead> & Team"}
+
+    summary = fetcher.project_creation_summary(
+        "[Launch] **review**", "EX", _PROJECT_LEAD["accountId"]
+    )
+
+    assert r"- Project name: \[Launch\] \*\*review\*\*" in summary.splitlines()
+    assert r"- Project lead: \<Lead\> \& Team" in summary.splitlines()
+
+
 def test_create_project_posts_confirmed_payload_once(
     project_http_boundary: tuple[JiraFetcher, list[tuple[str, str]], dict[str, Any]],
 ) -> None:
