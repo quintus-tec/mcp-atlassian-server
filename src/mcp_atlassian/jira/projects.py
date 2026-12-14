@@ -1,7 +1,15 @@
 """Module for Jira project operations."""
 
 import logging
+import re
+from string import punctuation
 from typing import Any
+
+from requests import Response
+from requests.exceptions import RequestException
+
+from mcp_atlassian.utils.http import CircuitBreakerOpenError
+from mcp_atlassian.utils.upstream_errors import extract_error_message, run_untraced
 
 from ..models import JiraProject
 from ..models.jira.search import JiraSearchResult
@@ -11,6 +19,94 @@ from .protocols import SearchOperationsProto
 
 logger = logging.getLogger("mcp-jira")
 
+_CLOUD_PROJECT_TEMPLATE = (
+    "com.atlassian.jira-core-project-templates:jira-core-simplified-project-management"
+)
+_CLOUD_PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9]{1,9}")
+_CLOUD_SITE_ORIGIN = re.compile(
+    r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net/?",
+    re.ASCII | re.IGNORECASE,
+)
+_ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.-]*")
+_MARKDOWN_PUNCTUATION = re.compile(f"[{re.escape(punctuation)}]")
+_OUTCOME_UNKNOWN = (
+    "Jira did not confirm creation. Check the same key and name in Jira "
+    "before trying again."
+)
+_PROJECT_REQUESTS_PAUSED = "Requests to Jira are temporarily paused. No project was submitted. Try again later."
+
+
+class ProjectCreationError(ValueError):
+    """A stable, sanitized failure safe to relay through the MCP tool."""
+
+    def __init__(self, category: str, message: str) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+def _project_api_error(response: Response, *, mutation: bool) -> ProjectCreationError:
+    """Translate Jira failures without exposing upstream content."""
+    status = response.status_code
+    detail = extract_error_message(response).lower()
+    if status == 401 and (
+        "scope" in detail
+        or "insufficient_scope" in response.headers.get("WWW-Authenticate", "")
+    ):
+        return ProjectCreationError(
+            "unauthorized",
+            "The connected Atlassian account lacks a required OAuth scope.",
+        )
+    if status == 401:
+        return ProjectCreationError(
+            "unauthorized",
+            "Atlassian authorization expired or was revoked. Reconnect the account.",
+        )
+    if status == 403:
+        return ProjectCreationError(
+            "unauthorized", "The connected account lacks the required Jira permissions."
+        )
+    if status == 429:
+        return ProjectCreationError(
+            "rate_limited", "Jira is rate limiting requests. Wait before trying again."
+        )
+    if mutation and (
+        status == 409
+        or (
+            status == 400
+            and any(
+                duplicate in detail
+                for duplicate in (
+                    "already exists",
+                    "already in use",
+                    "duplicate",
+                    "already taken",
+                )
+            )
+        )
+    ):
+        return ProjectCreationError(
+            "conflict", "A Jira project with that key or name already exists."
+        )
+    if mutation and status in (400, 422):
+        return ProjectCreationError(
+            "invalid_input",
+            "Jira rejected the project details. Check the name, key and lead.",
+        )
+    if mutation:
+        return ProjectCreationError("outcome_unknown", _OUTCOME_UNKNOWN)
+    return ProjectCreationError(
+        "invalid_input" if status in (400, 404) else "outcome_unknown",
+        "Could not verify the Jira site or active project lead. No project was submitted.",
+    )
+
+
+def _project_response_body(response: Response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
 
 class ProjectsMixin(JiraClient, SearchOperationsProto):
     """Mixin for Jira project operations.
@@ -18,6 +114,145 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
     This mixin provides methods for retrieving and working with Jira projects,
     including project details, components, versions, and other project-related operations.
     """
+
+    def _validate_project_creation(
+        self, name: str, project_key: str, lead_account_id: str
+    ) -> tuple[str, str, str]:
+        """Resolve the submitted lead and site through the selected Jira gateway."""
+        name = name.strip()
+        if not name or not name.isprintable() or "://" in name:
+            raise ProjectCreationError("invalid_input", "Enter a valid project name.")
+        if not _CLOUD_PROJECT_KEY.fullmatch(project_key):
+            raise ProjectCreationError(
+                "invalid_input",
+                "Enter a Jira key with 2–10 uppercase letters or digits, starting with a letter.",
+            )
+        if not _ACCOUNT_ID.fullmatch(lead_account_id):
+            raise ProjectCreationError(
+                "invalid_input",
+                "Enter the exact Atlassian account ID of the project lead.",
+            )
+        oauth = self.config.oauth_config
+        if (
+            self.config.auth_type != "oauth"
+            or not oauth
+            or getattr(oauth, "is_data_center", False)
+            or not oauth.cloud_id
+            or not re.fullmatch(r"[A-Za-z0-9-]+", oauth.cloud_id)
+            or self.jira.url != f"https://api.atlassian.com/ex/jira/{oauth.cloud_id}"
+        ):
+            raise ProjectCreationError(
+                "unauthorized", "Connect a Jira Cloud account and select its Jira site."
+            )
+
+        site = self._get_project_creation_context("serverInfo")
+        origin = site.get("baseUrl")
+        if not isinstance(origin, str) or not _CLOUD_SITE_ORIGIN.fullmatch(origin):
+            raise ProjectCreationError(
+                "outcome_unknown",
+                "Could not verify the Jira Cloud site. No project was submitted.",
+            )
+
+        user = self._get_project_creation_context("user", accountId=lead_account_id)
+        display_name = user.get("displayName")
+        display_name = display_name.strip() if isinstance(display_name, str) else ""
+        if (
+            user.get("accountId") != lead_account_id
+            or user.get("active") is not True
+            or not display_name
+            or not display_name.isprintable()
+        ):
+            raise ProjectCreationError(
+                "invalid_input",
+                "The exact project lead must be an active user on the selected Jira site.",
+            )
+        return name, origin.rstrip("/").lower(), display_name
+
+    def _get_project_creation_context(
+        self, resource: str, **params: str
+    ) -> dict[str, Any]:
+        path = self.jira.resource_url(resource, api_version="3")
+        try:
+            response = self.jira._session.get(
+                f"{self.jira.url}/{path}",
+                params=params,
+                timeout=self.config.timeout,
+                allow_redirects=False,
+            )
+        except CircuitBreakerOpenError:
+            raise ProjectCreationError(
+                "rate_limited", _PROJECT_REQUESTS_PAUSED
+            ) from None
+        except (RequestException, ValueError):
+            raise ProjectCreationError(
+                "outcome_unknown",
+                "Could not verify the Jira site or active project lead. No project was submitted.",
+            ) from None
+        if response.status_code != 200:
+            raise _project_api_error(response, mutation=False)
+        return _project_response_body(response)
+
+    def project_creation_summary(
+        self, name: str, project_key: str, lead_account_id: str
+    ) -> str:
+        """Validate a project proposal and return plain text for confirmation."""
+        name, origin, display_name = run_untraced(
+            self._validate_project_creation, name, project_key, lead_account_id
+        )
+        # The confirmation card renders Markdown. Escape values independently
+        # of the project data so punctuation cannot obscure the agreed details.
+        display_project = _MARKDOWN_PUNCTUATION.sub(r"\\\g<0>", name)
+        display_lead = _MARKDOWN_PUNCTUATION.sub(r"\\\g<0>", display_name)
+        return (
+            f"- Jira site: {origin}\n"
+            f"- Project name: {display_project}\n"
+            f"- Project key: {project_key}\n"
+            f"- Project lead: {display_lead}\n"
+            "- Template: Business project management"
+        )
+
+    def create_project(
+        self, name: str, project_key: str, lead_account_id: str
+    ) -> dict[str, bool | str]:
+        """Create a Jira Cloud project and return its key and canonical site link."""
+        try:
+            name, origin, _ = run_untraced(
+                self._validate_project_creation, name, project_key, lead_account_id
+            )
+            response = run_untraced(
+                self._post_api3_once,
+                "project",
+                {
+                    "name": name,
+                    "key": project_key,
+                    "leadAccountId": lead_account_id,
+                    "projectTypeKey": "business",
+                    "projectTemplateKey": _CLOUD_PROJECT_TEMPLATE,
+                },
+            )
+            if response.status_code != 201:
+                raise _project_api_error(response, mutation=True)
+            if _project_response_body(response).get("key") != project_key:
+                raise ProjectCreationError("outcome_unknown", _OUTCOME_UNKNOWN)
+        except ProjectCreationError as exc:
+            return {"success": False, "error": exc.category, "message": str(exc)}
+        except CircuitBreakerOpenError:
+            return {
+                "success": False,
+                "error": "rate_limited",
+                "message": _PROJECT_REQUESTS_PAUSED,
+            }
+        except RequestException:
+            return {
+                "success": False,
+                "error": "outcome_unknown",
+                "message": _OUTCOME_UNKNOWN,
+            }
+        return {
+            "success": True,
+            "key": project_key,
+            "url": f"{origin}/browse/{project_key}",
+        }
 
     def get_all_projects(self, include_archived: bool = False) -> list[dict[str, Any]]:
         """

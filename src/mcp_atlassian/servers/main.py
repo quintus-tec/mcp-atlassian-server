@@ -44,8 +44,9 @@ from mcp_atlassian.utils.urls import is_atlassian_cloud_url, validate_url_for_ss
 from .client_storage import build_oauth_client_storage_from_env
 from .confluence import confluence_mcp
 from .context import MainAppContext
+from .dependencies import jira_project_cloud_id
 from .error_handling import ErrorPreservingFastMCP
-from .jira import jira_mcp
+from .jira import JIRA_PROJECT_CREATION_TAG, jira_mcp
 from .oauth_proxy import HardenedOAuthProxy, parse_env_list
 
 logger = logging.getLogger("mcp-atlassian.server.main")
@@ -271,6 +272,7 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
             "enabled_toolsets_filter": enabled_toolsets_filter,
             "app_lifespan_state": app_lifespan_state,
             "header_based_services": header_based_services,
+            "jira_project_cloud_id": jira_project_cloud_id(request),
         }
 
     def _is_tool_authorized(
@@ -284,6 +286,10 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         unavailable-service tool simply fails naturally if called.)
         """
         tool_tags = tool_obj.tags
+        if JIRA_PROJECT_CREATION_TAG in tool_tags and not ctx.get(
+            "jira_project_cloud_id"
+        ):
+            return False
         if not should_include_tool_by_toolset(
             tool_tags, ctx["enabled_toolsets_filter"]
         ):
