@@ -15,8 +15,8 @@ from md2conf.converter import (
     attachment_name,
     elements_from_strings,
     elements_to_string,
-    markdown_to_html,
 )
+from md2conf.markdown import markdown_to_html
 from md2conf.metadata import ConfluenceSiteMetadata
 
 from .base import BasePreprocessor
@@ -71,10 +71,10 @@ class ConfluencePreprocessor(BasePreprocessor):
             apply_task_lists: Whether to convert GFM task-list items
                 (``- [ ]`` / ``- [x]``) to Confluence ``ac:task-list`` macros
                 (default: True)
-            table_layout: Optional table width preset applied to all tables in the output.
+            table_layout: Optional width preset for all tables in the output.
                 Values: 'full-width' (1800 px), 'wide' (960 px), or 'default'
                 (760 px / Confluence default).
-                When None, tables retain the default 760 px width emitted by the converter.
+                When None, tables keep the converter's default 760 px width.
 
         Returns:
             Confluence storage format (XHTML) string
