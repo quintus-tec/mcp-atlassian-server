@@ -1695,3 +1695,14 @@ def test_update_project_version_error(projects_mixin: ProjectsMixin) -> None:
     ):
         with pytest.raises(Exception):
             projects_mixin.update_project_version("303", archived=True)
+
+
+def test_get_project_issues_failure_does_not_report_a_total(
+    projects_mixin: ProjectsMixin,
+) -> None:
+    """A failed search has no count, so it must not publish a zero."""
+    projects_mixin.search_issues = MagicMock(side_effect=Exception("boom"))
+
+    result = projects_mixin.get_project_issues("TEST")
+
+    assert result.to_simplified_dict()["total_disponivel"] is False

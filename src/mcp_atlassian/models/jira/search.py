@@ -20,7 +20,7 @@ class JiraSearchResult(ApiModel):
     Model representing a Jira search (JQL) result.
     """
 
-    total: int = 0
+    total: int | None = None
     start_at: int = 0
     max_results: int = 0
     issues: list[JiraIssue] = Field(default_factory=list)
@@ -73,10 +73,13 @@ class JiraSearchResult(ApiModel):
         raw_start_at = data.get("startAt")
         raw_max_results = data.get("maxResults")
 
+        # Cloud's /search/jql returns no total: None, never a sentinel number.
         try:
-            total = int(raw_total) if raw_total is not None else -1
+            total = int(raw_total) if raw_total is not None else None
         except (ValueError, TypeError):
-            total = -1
+            total = None
+        if total is not None and total < 0:
+            total = None
 
         try:
             start_at = int(raw_start_at) if raw_start_at is not None else -1
@@ -115,6 +118,7 @@ class JiraSearchResult(ApiModel):
         """Convert to simplified dictionary for API response."""
         result: dict[str, Any] = {
             "total": self.total,
+            "total_disponivel": self.total is not None,
             "start_at": self.start_at,
             "max_results": self.max_results,
             "issues": [issue.to_simplified_dict() for issue in self.issues],
@@ -127,6 +131,7 @@ class JiraSearchResult(ApiModel):
         """Like ``to_simplified_dict`` but with display-name keys on each issue."""
         result: dict[str, Any] = {
             "total": self.total,
+            "total_disponivel": self.total is not None,
             "start_at": self.start_at,
             "max_results": self.max_results,
             "issues": [issue.to_display_name_dict() for issue in self.issues],

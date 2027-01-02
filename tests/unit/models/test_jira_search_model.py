@@ -27,7 +27,7 @@ class TestJiraSearchResult:
     def test_from_api_response_with_empty_data(self):
         """Test creating a JiraSearchResult from empty data."""
         result = JiraSearchResult.from_api_response({})
-        assert result.total == 0
+        assert result.total is None
         assert result.start_at == 0
         assert result.max_results == 0
         assert result.issues == []
@@ -41,8 +41,8 @@ class TestJiraSearchResult:
         api_data.pop("maxResults", None)
 
         search_result = JiraSearchResult.from_api_response(api_data)
-        # Verify that -1 is used for missing metadata
-        assert search_result.total == -1
+        # No total stays unknown; paging metadata keeps -1
+        assert search_result.total is None
         assert search_result.start_at == -1
         assert search_result.max_results == -1
         assert len(search_result.issues) == 1  # Assuming mock data has issues
@@ -61,6 +61,7 @@ class TestJiraSearchResult:
 
         # Verify metadata values
         assert simplified["total"] == 34
+        assert simplified["total_disponivel"] is True
         assert simplified["start_at"] == 0
         assert simplified["max_results"] == 5
 
@@ -102,7 +103,8 @@ class TestJiraSearchResult:
         simplified = search_result.to_simplified_dict()
 
         assert isinstance(simplified, dict)
-        assert simplified["total"] == 0
+        assert simplified["total"] is None
+        assert simplified["total_disponivel"] is False
         assert simplified["start_at"] == 0
         assert simplified["max_results"] == 0
         assert simplified["issues"] == []
@@ -170,6 +172,7 @@ class TestJiraSearchResult:
 
         result = JiraSearchResult.from_api_response(mock_data)
         assert result.next_page_token == "eyJhbGciOiJIUzI1NiJ9.abc123"
+        assert result.total is None  # a negative count is not a count
 
     def test_from_api_response_without_next_page_token(self):
         """Test from_api_response sets next_page_token to None when absent."""
