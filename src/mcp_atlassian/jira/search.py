@@ -177,10 +177,9 @@ class SearchMixin(JiraClient, IssueOperationsProto):
                         break
 
                 # Build response dict for model
-                # Note: v3 API doesn't provide total count, so we use -1
+                # v3 API provides no total count, so none is set here
                 response_dict: dict[str, Any] = {
                     "issues": all_issues[:limit],
-                    "total": -1,
                     "startAt": 0,
                     "maxResults": limit,
                 }

@@ -810,7 +810,8 @@ async def search(
         str | None,
         Field(
             description=(
-                "(Optional) Pagination token from a previous search result. "
+                "(Optional) next_page_token of the previous search result, sent "
+                "with the same query. "
                 "Cloud only — Server/DC uses start_at for pagination."
             ),
             default=None,
@@ -830,6 +831,13 @@ async def search(
     ] = False,
 ) -> str:
     """Search Jira issues using JQL (Jira Query Language).
+
+    Paginating: end the JQL with a stable order on fields that do not change
+    (ORDER BY created ASC, key ASC), never "updated". On Cloud, pass
+    next_page_token back as page_token with the same query until the response
+    has no next_page_token. On Server/DC, advance start_at. When
+    total_disponivel is false, total is null: Jira gave no count, so count the
+    issues only after reading every page.
 
     Args:
         ctx: The FastMCP context.
