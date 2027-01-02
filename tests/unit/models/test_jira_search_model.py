@@ -61,6 +61,7 @@ class TestJiraSearchResult:
 
         # Verify metadata values
         assert simplified["total"] == 34
+        assert simplified["total_disponivel"] is True
         assert simplified["start_at"] == 0
         assert simplified["max_results"] == 5
 
@@ -170,6 +171,7 @@ class TestJiraSearchResult:
 
         result = JiraSearchResult.from_api_response(mock_data)
         assert result.next_page_token == "eyJhbGciOiJIUzI1NiJ9.abc123"
+        assert result.total is None  # a negative count is not a count
 
     def test_from_api_response_without_next_page_token(self):
         """Test from_api_response sets next_page_token to None when absent."""
