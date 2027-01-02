@@ -14,7 +14,11 @@
 
 ### Code review
 
-Pending.
+General review, 2 `low` findings, both applied:
+
+- An empty or invalid API payload kept the default `total=0` and was published as a real count; the
+  default is now `None`.
+- The real-API test docstring still said Cloud returns `total = -1`.
 
 ## 2. Affected endpoints
 

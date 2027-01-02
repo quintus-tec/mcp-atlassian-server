@@ -20,7 +20,7 @@ class JiraSearchResult(ApiModel):
     Model representing a Jira search (JQL) result.
     """
 
-    total: int | None = 0
+    total: int | None = None
     start_at: int = 0
     max_results: int = 0
     issues: list[JiraIssue] = Field(default_factory=list)

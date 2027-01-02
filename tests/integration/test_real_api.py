@@ -185,7 +185,7 @@ class TestRealJiraAPI(BaseAuthTest):
     ):
         """Test JQL search pagination across two pages.
 
-        Cloud ignores ``start`` and returns ``total = -1``; the only way to
+        Cloud ignores ``start`` and returns no total (``None``); the only way to
         page is ``next_page_token``. Seed exactly 3 issues so a real second
         page exists (limit=2 -> page1 of 2, page2 of 1).
         """

@@ -27,7 +27,7 @@ class TestJiraSearchResult:
     def test_from_api_response_with_empty_data(self):
         """Test creating a JiraSearchResult from empty data."""
         result = JiraSearchResult.from_api_response({})
-        assert result.total == 0
+        assert result.total is None
         assert result.start_at == 0
         assert result.max_results == 0
         assert result.issues == []
@@ -103,7 +103,8 @@ class TestJiraSearchResult:
         simplified = search_result.to_simplified_dict()
 
         assert isinstance(simplified, dict)
-        assert simplified["total"] == 0
+        assert simplified["total"] is None
+        assert simplified["total_disponivel"] is False
         assert simplified["start_at"] == 0
         assert simplified["max_results"] == 0
         assert simplified["issues"] == []

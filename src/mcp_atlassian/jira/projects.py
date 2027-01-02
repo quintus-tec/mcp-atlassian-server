@@ -801,7 +801,7 @@ class ProjectsMixin(JiraClient, SearchOperationsProto):
 
         except Exception as e:
             logger.error(f"Error getting issues for project {project_key}: {str(e)}")
-            return JiraSearchResult(issues=[], total=None)
+            return JiraSearchResult(issues=[])
 
     def get_project_keys(self) -> list[str]:
         """
